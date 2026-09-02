@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Auto Game Mode** (off by default, toggle in the tray menu): while a fullscreen app is in the
   foreground the profile is reverted to Default, and it is restored automatically a few seconds
   after the app closes or loses fullscreen. Intended for HDR games, which the SDR gamma LUT would
-  otherwise distort. Detection uses the same fullscreen signal Windows uses to suppress
-  notifications, so any fullscreen app (including fullscreen video) triggers it.
+  otherwise distort. A fullscreen app is recognised when Windows' own fullscreen flag (the one
+  that suppresses notifications) is raised, or when the foreground window has no title bar and
+  covers its whole monitor. Any fullscreen app (including fullscreen video) triggers it.
 - Manual actions win over Game Mode: applying the profile during a fullscreen session keeps it on
   for that session; reverting manually while paused means it is not auto-restored afterwards.
 - Tray tooltip shows "Default (paused for fullscreen app)" while Game Mode has the profile paused.

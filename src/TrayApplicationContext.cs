@@ -909,18 +909,119 @@ namespace SystemTrayApp
         private const int QUNS_BUSY = 2;                    // A fullscreen (borderless, monitor-covering) app is in the foreground
         private const int QUNS_RUNNING_D3D_FULL_SCREEN = 3; // An exclusive-fullscreen Direct3D app is in the foreground
 
+        // Geometry fallback: the shell's fullscreen flag can lag by several seconds and is not raised
+        // for every fullscreen window (e.g. a fullscreen video that is paused), so also treat the
+        // foreground window as fullscreen when it has no title bar and covers its whole monitor.
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+
+        private const int GWL_STYLE = -16;
+        private const int WS_CAPTION = 0x00C00000; // WS_BORDER | WS_DLGFRAME: a normal titled window
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        private const int DWMWA_CLOAKED = 14;
+        private static readonly int OwnProcessId = Environment.ProcessId;
+
+        // Top-level shell windows that legitimately cover the monitor without a caption
+        // (desktop, taskbar, Start/Action Center hosts). Never count these as a fullscreen app.
+        private static readonly HashSet<string> ShellWindowClasses = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"
+        };
+
         private static bool IsFullscreenAppActive()
         {
             try
             {
                 int hr = SHQueryUserNotificationState(out int state);
-                return hr == 0 && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN);
+                if (hr == 0 && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN))
+                {
+                    return true;
+                }
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"Error querying fullscreen state: {ex}");
+            }
+
+            try
+            {
+                return IsForegroundWindowFullscreen();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error inspecting foreground window: {ex}");
                 return false;
             }
+        }
+
+        private static bool IsForegroundWindowFullscreen()
+        {
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == OwnProcessId)
+            {
+                return false;
+            }
+
+            var className = new System.Text.StringBuilder(256);
+            GetClassName(hwnd, className, className.Capacity);
+            if (ShellWindowClasses.Contains(className.ToString()))
+            {
+                return false;
+            }
+
+            int style = GetWindowLong(hwnd, GWL_STYLE);
+            if ((style & WS_CAPTION) == WS_CAPTION)
+            {
+                return false; // Titled window, e.g. a maximized browser or editor
+            }
+
+            if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                return false; // Hidden by DWM (other virtual desktop, suspended UWP app)
+            }
+
+            if (!GetWindowRect(hwnd, out RECT rect))
+            {
+                return false;
+            }
+
+            IntPtr monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info))
+            {
+                return false;
+            }
+
+            return rect.Left <= info.rcMonitor.Left
+                && rect.Top <= info.rcMonitor.Top
+                && rect.Right >= info.rcMonitor.Right
+                && rect.Bottom >= info.rcMonitor.Bottom;
         }
 
         private async void GameModeTimer_Tick(object? sender, EventArgs e)

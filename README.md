@@ -96,7 +96,7 @@ The sRGB-to-gamma LUT is meant for SDR content shown on an HDR display. A game r
 - While a fullscreen app is in the foreground, the profile is reverted to Default (within about 2 seconds).
 - About 6 seconds after the fullscreen app closes or loses fullscreen, the profile is restored.
 - Pressing the apply hotkey during a game keeps the profile on for that session; reverting manually while paused means it stays off afterwards.
-- Detection relies on the same fullscreen signal Windows uses to suppress notifications, so it needs no game list. The trade-off is that any fullscreen app counts, including fullscreen video in a browser.
+- Detection needs no game list. A fullscreen app is recognised when Windows' own fullscreen flag (the one that suppresses notifications) is raised, or when the foreground window has no title bar and covers its whole monitor. The trade-off is that any fullscreen app counts, including fullscreen video in a browser.
 - The setting is remembered between restarts and is off by default.
 
 ### Notifications
