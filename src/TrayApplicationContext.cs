@@ -484,7 +484,30 @@ namespace SystemTrayApp
         {
             try
             {
-                return Process.GetProcessesByName("SystemSettings").Length > 0;
+                // Windows 11 keeps SystemSettings.exe resident (suspended, with its window cloaked)
+                // long after the Settings window has been closed. Treating the bare process as
+                // "Settings is open" made the watchdog reapply the profile every few seconds
+                // indefinitely, so require a visible, un-cloaked window.
+                foreach (var process in Process.GetProcessesByName("SystemSettings"))
+                {
+                    using (process)
+                    {
+                        IntPtr hwnd = process.MainWindowHandle;
+                        if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd))
+                        {
+                            continue;
+                        }
+
+                        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                        {
+                            continue;
+                        }
+
+                        return true;
+                    }
+                }
+
+                return false;
             }
             catch (Exception ex)
             {
@@ -977,6 +1000,8 @@ namespace SystemTrayApp
         private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT { public int Left, Top, Right, Bottom; }

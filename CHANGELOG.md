@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Manual actions win over Game Mode: applying the profile during a fullscreen session keeps it on
   for that session; reverting manually while paused means it is not auto-restored afterwards.
 - Tray tooltip shows "Default (paused for fullscreen app)" while Game Mode has the profile paused.
+- Opt-in diagnostic log (`HKCU\SOFTWARE\HDRGammaFix\DiagnosticLog = 1`) written to
+  `%LOCALAPPDATA%\HDRGammaFix\diagnostic.log`, recording Game Mode decisions and every
+  dispwin.exe run with exit code and duration.
+
+### Fixed
+- On Windows 11 the Settings app stays resident (suspended, window cloaked) after it is closed.
+  The settings watchdog treated that as "Settings is open" and reapplied the profile every few
+  seconds indefinitely, spawning dispwin.exe twice every 4 seconds. It now only reacts to a
+  visible Settings window.
 
 ## [1.2.1] - 2026-08-28
 
