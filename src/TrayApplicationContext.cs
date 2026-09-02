@@ -84,12 +84,18 @@ namespace SystemTrayApp
         private System.Windows.Forms.Timer _gameModeTimer = null!;
         private const int GameModePollIntervalMilliseconds = 2000;
         private const int GameModeEnterThreshold = 1; // Consecutive polls seeing a fullscreen app before pausing the profile (~2s)
-        private const int GameModeExitThreshold = 3;  // Consecutive polls with no fullscreen app before restoring it (~6s; rides out loading screens and brief alt-tabs)
+        private const int GameModeExitThreshold = 2;  // Consecutive polls with no fullscreen app before restoring it (~4s; rides out brief alt-tabs)
         private int _fullscreenPollCount;
         private int _noFullscreenPollCount;
         private bool _gameModePaused;       // Profile was reverted by Game Mode and should be restored when the fullscreen app goes away
         private bool _gameModeUserOverride; // User re-applied the profile during a fullscreen session; leave it alone until that session ends
         private ToolStripMenuItem _gameModeMenuItem = null!;
+
+        // --- Diagnostic log (opt-in: HKCU\SOFTWARE\HDRGammaFix\DiagnosticLog = 1) ---
+        // Appends timestamped lines to %LOCALAPPDATA%\HDRGammaFix\diagnostic.log. Off by default.
+        private static readonly object DiagLogLock = new object();
+        private static bool _diagnosticLogEnabled;
+        private static string? _diagnosticLogPath;
 
         // Monitor information structure
         public struct MonitorInfo
@@ -144,6 +150,8 @@ namespace SystemTrayApp
 
         public TrayApplicationContext()
         {
+            LoadDiagnosticSetting();
+            LogDiag($"Startup v{Application.ProductVersion}");
             InitializeNotificationTimer(); // Initialize the notification timer first
             InitializeProfileRecoveryTimer();
             InitializeSettingsWatchdogTimer();
@@ -864,6 +872,47 @@ namespace SystemTrayApp
             }
         }
 
+        // --- Diagnostic log ---
+        private static void LoadDiagnosticSetting()
+        {
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RegistryKeyPath, false);
+                _diagnosticLogEnabled = key?.GetValue("DiagnosticLog") is int value && value != 0;
+                if (_diagnosticLogEnabled)
+                {
+                    string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HDRGammaFix");
+                    Directory.CreateDirectory(dir);
+                    _diagnosticLogPath = Path.Combine(dir, "diagnostic.log");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error loading diagnostic setting: {ex}");
+                _diagnosticLogEnabled = false;
+            }
+        }
+
+        private static void LogDiag(string message)
+        {
+            if (!_diagnosticLogEnabled || _diagnosticLogPath == null)
+            {
+                return;
+            }
+
+            try
+            {
+                lock (DiagLogLock)
+                {
+                    File.AppendAllText(_diagnosticLogPath, $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error writing diagnostic log: {ex}");
+            }
+        }
+
         private void InitializeGameModeTimer()
         {
             _gameModeTimer = new System.Windows.Forms.Timer
@@ -1031,7 +1080,13 @@ namespace SystemTrayApp
                 return; // Try again on the next tick
             }
 
-            if (IsFullscreenAppActive())
+            bool fullscreen = IsFullscreenAppActive();
+            if (_diagnosticLogEnabled && fullscreen != (_fullscreenPollCount > 0))
+            {
+                LogDiag($"GameMode: fullscreen={fullscreen} paused={_gameModePaused} override={_gameModeUserOverride} defaultProfile={_isDefaultProfile} {DescribeFullscreenState()}");
+            }
+
+            if (fullscreen)
             {
                 _noFullscreenPollCount = 0;
                 _fullscreenPollCount++;
@@ -1047,13 +1102,16 @@ namespace SystemTrayApp
                 }
 
                 _gameModePaused = true;
+                LogDiag("GameMode: reverting to Default");
                 await RevertToDefaultAsync(showNotification: false);
                 if (!_isDefaultProfile)
                 {
                     _gameModePaused = false; // Revert failed; retry on a later tick
+                    LogDiag("GameMode: revert FAILED, will retry");
                     return;
                 }
 
+                LogDiag("GameMode: reverted");
                 UpdateIconAndText();
                 QueueBalloonTip("Game Mode",
                               $"Fullscreen app detected. Reverted to Default until it closes{GetMonitorDisplayText()}",
@@ -1078,13 +1136,43 @@ namespace SystemTrayApp
                 _gameModePaused = false;
                 if (_isDefaultProfile)
                 {
+                    LogDiag("GameMode: restoring profile");
                     await ApplySrgbToGammaAsync(showNotification: false);
+                    if (_isDefaultProfile)
+                    {
+                        _gameModePaused = true; // Restore failed; retry on a later tick
+                        LogDiag("GameMode: restore FAILED, will retry");
+                        return;
+                    }
                 }
 
+                LogDiag("GameMode: restored");
                 UpdateIconAndText();
                 QueueBalloonTip("Game Mode",
                               $"Fullscreen app closed. Restored sRGB to Gamma profile{GetMonitorDisplayText()}",
                               ToolTipIcon.Info);
+            }
+        }
+
+        /// <summary>Diagnostic-log helper: which signal says fullscreen, and what the foreground window looks like.</summary>
+        private static string DescribeFullscreenState()
+        {
+            try
+            {
+                SHQueryUserNotificationState(out int quns);
+                IntPtr hwnd = GetForegroundWindow();
+                var cls = new System.Text.StringBuilder(256);
+                GetClassName(hwnd, cls, cls.Capacity);
+                GetWindowThreadProcessId(hwnd, out uint pid);
+                string proc = "?";
+                try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                GetWindowRect(hwnd, out RECT r);
+                int style = GetWindowLong(hwnd, GWL_STYLE);
+                return $"quns={quns} geometry={IsForegroundWindowFullscreen()} fg={proc}[{cls}] rect=({r.Left},{r.Top})-({r.Right},{r.Bottom}) caption={(style & WS_CAPTION) == WS_CAPTION}";
+            }
+            catch (Exception ex)
+            {
+                return $"describe-failed: {ex.Message}";
             }
         }
 
@@ -1692,7 +1780,9 @@ namespace SystemTrayApp
             // events fire while Windows is still settling the new topology, so a "-d N" index
             // resolved when the event arrived can, by the time we actually run dispwin, refer to a
             // completely different physical monitor.
+            var detectStopwatch = Stopwatch.StartNew();
             var monitors = await Task.Run(DetectMonitors);
+            LogDiag($"{fileName}: detected {monitors.Count} monitor(s) in {detectStopwatch.ElapsedMilliseconds} ms");
             RunOnUiThread(() => ApplyDetectedMonitors(monitors, showNotificationOnChange: false));
 
             // If "All Monitors" is selected, apply to each currently connected monitor
@@ -1796,13 +1886,16 @@ namespace SystemTrayApp
                 _activeDispwinProcess = process;
 
                 // Wait asynchronously so the UI thread stays responsive
+                var stopwatch = Stopwatch.StartNew();
                 await process.WaitForExitAsync(timeoutCts.Token);
+                LogDiag($"dispwin {arguments} -> exit {process.ExitCode} in {stopwatch.ElapsedMilliseconds} ms");
                 return process.ExitCode == 0;
             }
             catch (OperationCanceledException)
             {
                 // Timed out: make sure the process is not left running in the background
                 Debug.WriteLine($"dispwin.exe timed out. Arguments: {arguments}");
+                LogDiag($"dispwin {arguments} -> TIMEOUT");
                 return false;
             }
             catch (Exception ex)

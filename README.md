@@ -94,7 +94,7 @@ When moving or sharing the application, ensure these files stay together:
 ### Auto Game Mode
 The sRGB-to-gamma LUT is meant for SDR content shown on an HDR display. A game rendering in true HDR gets the same ramp applied on top and looks wrong. Enable **Auto Game Mode** in the context menu to handle this automatically:
 - While a fullscreen app is in the foreground, the profile is reverted to Default (within about 2 seconds).
-- About 6 seconds after the fullscreen app closes or loses fullscreen, the profile is restored.
+- About 4 seconds after the fullscreen app closes or loses fullscreen, the profile is restored.
 - Pressing the apply hotkey during a game keeps the profile on for that session; reverting manually while paused means it stays off afterwards.
 - Detection needs no game list. A fullscreen app is recognised when Windows' own fullscreen flag (the one that suppresses notifications) is raised, or when the foreground window has no title bar and covers its whole monitor. The trade-off is that any fullscreen app counts, including fullscreen video in a browser.
 - The setting is remembered between restarts and is off by default.
@@ -110,6 +110,9 @@ The sRGB-to-gamma LUT is meant for SDR content shown on an HDR display. A game r
 - Ensure dispwin.exe is in the scripts folder
 - Try restarting the application to refresh monitor detection
 - Check that all monitors are properly connected and recognized by Windows
+
+### Diagnostic Log
+To troubleshoot Game Mode or profile application, set the DWORD value `DiagnosticLog` to `1` under `HKCU\SOFTWARE\HDRGammaFix` and restart the app. It then appends timestamped entries (fullscreen detection decisions, every dispwin.exe run with exit code and duration) to `%LOCALAPPDATA%\HDRGammaFix\diagnostic.log`. Delete the value or set it to `0` to turn logging off.
 
 ### Profile Not Applied
 - Verify all required files are present in the application folder
