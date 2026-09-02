@@ -75,7 +75,22 @@ namespace SystemTrayApp
         
         // --- Notification Settings ---
         private bool _notificationsEnabled = true; // Default to enabled, loaded from registry
-        
+
+        // --- Auto Game Mode (fullscreen detection) ---
+        // While enabled, the profile is reverted to Default whenever a fullscreen app (typically a game
+        // rendering in HDR, which the SDR LUT would otherwise distort) is in the foreground, and restored
+        // once it goes away. Detection is heuristic: any fullscreen app counts, including fullscreen video.
+        private bool _autoGameModeEnabled; // Loaded from registry; off by default
+        private System.Windows.Forms.Timer _gameModeTimer = null!;
+        private const int GameModePollIntervalMilliseconds = 2000;
+        private const int GameModeEnterThreshold = 1; // Consecutive polls seeing a fullscreen app before pausing the profile (~2s)
+        private const int GameModeExitThreshold = 3;  // Consecutive polls with no fullscreen app before restoring it (~6s; rides out loading screens and brief alt-tabs)
+        private int _fullscreenPollCount;
+        private int _noFullscreenPollCount;
+        private bool _gameModePaused;       // Profile was reverted by Game Mode and should be restored when the fullscreen app goes away
+        private bool _gameModeUserOverride; // User re-applied the profile during a fullscreen session; leave it alone until that session ends
+        private ToolStripMenuItem _gameModeMenuItem = null!;
+
         // Monitor information structure
         public struct MonitorInfo
         {
@@ -132,13 +147,20 @@ namespace SystemTrayApp
             InitializeNotificationTimer(); // Initialize the notification timer first
             InitializeProfileRecoveryTimer();
             InitializeSettingsWatchdogTimer();
+            InitializeGameModeTimer();
             _availableMonitors = DetectMonitors(); // Detect monitors
             LoadMonitorSelection(); // Load user's monitor preference
             LoadNotificationSetting(); // Load user's notification preference
             LoadHotkeySettings(); // Load user's hotkey preference
+            LoadGameModeSetting(); // Load user's Auto Game Mode preference
             InitializeComponent(); // Initialize UI elements
             RegisterHotkeys();     // Register hotkeys
             RegisterSystemEventHandlers();
+
+            if (_autoGameModeEnabled)
+            {
+                _gameModeTimer.Start();
+            }
 
             // Apply the profile on startup (notification will be queued)
             _ = ApplySrgbToGammaAsync();
@@ -170,6 +192,16 @@ namespace SystemTrayApp
             _contextMenu.Items.Add(_applyMenuItem);
             _contextMenu.Items.Add(_revertMenuItem);
             _contextMenu.Items.Add(new ToolStripSeparator());
+
+            // Auto Game Mode: pause the profile while a fullscreen app (game) is in front
+            _gameModeMenuItem = new ToolStripMenuItem("Auto Game Mode (revert while fullscreen)");
+            _gameModeMenuItem.Checked = _autoGameModeEnabled;
+            _gameModeMenuItem.ToolTipText = "Reverts to Default while a fullscreen app is in the foreground and restores the profile when it closes.";
+            _gameModeMenuItem.Click += (s, e) => {
+                _gameModeMenuItem.Checked = !_gameModeMenuItem.Checked;
+                SetAutoGameMode(_gameModeMenuItem.Checked);
+            };
+            _contextMenu.Items.Add(_gameModeMenuItem);
 
             // Add start with Windows option
             var startupItem = new ToolStripMenuItem("Run at Startup");
@@ -388,6 +420,7 @@ namespace SystemTrayApp
             {
                 _profileRecoveryTimer.Stop();
                 _settingsWatchdogTimer.Stop();
+                _gameModeTimer.Stop();
                 _pendingProfileRecoveryReason = null;
                 _pendingProfileRecoveryNotification = false;
             });
@@ -802,7 +835,180 @@ namespace SystemTrayApp
                 Debug.WriteLine($"Error saving notification setting: {ex}");
             }
         }
-        
+
+        // --- Auto Game Mode (fullscreen detection) ---
+        private void LoadGameModeSetting()
+        {
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RegistryKeyPath, false);
+                _autoGameModeEnabled = key?.GetValue("AutoGameMode") is int value && value != 0;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error loading game mode setting: {ex}");
+                _autoGameModeEnabled = false;
+            }
+        }
+
+        private void SaveGameModeSetting(bool enabled)
+        {
+            try
+            {
+                using RegistryKey key = Registry.CurrentUser.CreateSubKey(RegistryKeyPath);
+                key?.SetValue("AutoGameMode", enabled ? 1 : 0);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error saving game mode setting: {ex}");
+            }
+        }
+
+        private void InitializeGameModeTimer()
+        {
+            _gameModeTimer = new System.Windows.Forms.Timer
+            {
+                Interval = GameModePollIntervalMilliseconds,
+                Enabled = false // Started only while Auto Game Mode is enabled
+            };
+            _gameModeTimer.Tick += GameModeTimer_Tick;
+        }
+
+        private async void SetAutoGameMode(bool enabled)
+        {
+            _autoGameModeEnabled = enabled;
+            SaveGameModeSetting(enabled);
+            _fullscreenPollCount = 0;
+            _noFullscreenPollCount = 0;
+            _gameModeUserOverride = false;
+
+            if (enabled)
+            {
+                _gameModeTimer.Start();
+                return;
+            }
+
+            _gameModeTimer.Stop();
+            if (_gameModePaused)
+            {
+                // Feature switched off while a fullscreen app had paused the profile: put it back.
+                _gameModePaused = false;
+                UpdateIconAndText();
+                if (_isDefaultProfile)
+                {
+                    await ApplySrgbToGammaAsync(showNotification: false);
+                }
+            }
+        }
+
+        // Shell query used by Windows itself to decide whether notifications may be shown. It reports
+        // when the foreground window is an exclusive-fullscreen Direct3D app or a borderless window
+        // covering the whole monitor, which is exactly the "a game is running" signal we want.
+        [DllImport("shell32.dll")]
+        private static extern int SHQueryUserNotificationState(out int state);
+        private const int QUNS_BUSY = 2;                    // A fullscreen (borderless, monitor-covering) app is in the foreground
+        private const int QUNS_RUNNING_D3D_FULL_SCREEN = 3; // An exclusive-fullscreen Direct3D app is in the foreground
+
+        private static bool IsFullscreenAppActive()
+        {
+            try
+            {
+                int hr = SHQueryUserNotificationState(out int state);
+                return hr == 0 && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error querying fullscreen state: {ex}");
+                return false;
+            }
+        }
+
+        private async void GameModeTimer_Tick(object? sender, EventArgs e)
+        {
+            if (_sessionEnding || !_autoGameModeEnabled || _isOperationInProgress)
+            {
+                return; // Try again on the next tick
+            }
+
+            if (IsFullscreenAppActive())
+            {
+                _noFullscreenPollCount = 0;
+                _fullscreenPollCount++;
+
+                if (_gameModePaused || _gameModeUserOverride || _fullscreenPollCount < GameModeEnterThreshold)
+                {
+                    return;
+                }
+
+                if (_isDefaultProfile)
+                {
+                    return; // Nothing to pause, and nothing to restore later either
+                }
+
+                _gameModePaused = true;
+                await RevertToDefaultAsync(showNotification: false);
+                if (!_isDefaultProfile)
+                {
+                    _gameModePaused = false; // Revert failed; retry on a later tick
+                    return;
+                }
+
+                UpdateIconAndText();
+                QueueBalloonTip("Game Mode",
+                              $"Fullscreen app detected. Reverted to Default until it closes{GetMonitorDisplayText()}",
+                              ToolTipIcon.Info);
+            }
+            else
+            {
+                _fullscreenPollCount = 0;
+                _noFullscreenPollCount++;
+
+                if (_noFullscreenPollCount < GameModeExitThreshold)
+                {
+                    return;
+                }
+
+                _gameModeUserOverride = false;
+                if (!_gameModePaused)
+                {
+                    return;
+                }
+
+                _gameModePaused = false;
+                if (_isDefaultProfile)
+                {
+                    await ApplySrgbToGammaAsync(showNotification: false);
+                }
+
+                UpdateIconAndText();
+                QueueBalloonTip("Game Mode",
+                              $"Fullscreen app closed. Restored sRGB to Gamma profile{GetMonitorDisplayText()}",
+                              ToolTipIcon.Info);
+            }
+        }
+
+        /// <summary>
+        /// Called when the user explicitly applies the profile. If Game Mode had paused it, the user
+        /// wins: stop fighting them until the current fullscreen session ends.
+        /// </summary>
+        private void NoteManualApply()
+        {
+            if (_gameModePaused)
+            {
+                _gameModePaused = false;
+                _gameModeUserOverride = true;
+            }
+        }
+
+        /// <summary>
+        /// Called when the user explicitly reverts. If Game Mode had paused the profile, the user now
+        /// owns the Default state, so it must not be auto-restored when the fullscreen app closes.
+        /// </summary>
+        private void NoteManualRevert()
+        {
+            _gameModePaused = false;
+        }
+
         // --- Hotkey Configuration ---
         private void LoadHotkeySettings()
         {
@@ -1141,10 +1347,12 @@ namespace SystemTrayApp
             switch (hotkeyId)
             {
                 case HOTKEY_ID_GAMMA:
+                    NoteManualApply();
                     await ApplySrgbToGammaAsync();
                     break;
 
                 case HOTKEY_ID_DEFAULT:
+                    NoteManualRevert();
                     await RevertToDefaultAsync();
                     break;
             }
@@ -1213,10 +1421,12 @@ namespace SystemTrayApp
         {
             if (_isDefaultProfile)
             {
+                NoteManualApply();
                 await ApplySrgbToGammaAsync();
             }
             else
             {
+                NoteManualRevert();
                 await RevertToDefaultAsync();
             }
         }
@@ -1226,9 +1436,11 @@ namespace SystemTrayApp
             if (_notifyIcon == null) return;
 
             _notifyIcon.Icon = _isDefaultProfile ? _defaultIcon : _gammaIcon;
-            
+
             // Build tooltip text with monitor information
-            string profileText = _isDefaultProfile ? "Default" : "sRGB to Gamma";
+            string profileText = _isDefaultProfile
+                ? (_gameModePaused ? "Default (paused for fullscreen app)" : "Default")
+                : "sRGB to Gamma";
             string monitorText = GetMonitorDisplayText();
             
             _notifyIcon.Text = $"HDR Gamma Fix: {profileText}{monitorText}";
@@ -1352,8 +1564,17 @@ namespace SystemTrayApp
             }
         }
 
-        private async void OnApplySrgbToGamma(object? sender, EventArgs e) => await ApplySrgbToGammaAsync();
-        private async void OnRevertToDefault(object? sender, EventArgs e) => await RevertToDefaultAsync();
+        private async void OnApplySrgbToGamma(object? sender, EventArgs e)
+        {
+            NoteManualApply();
+            await ApplySrgbToGammaAsync();
+        }
+
+        private async void OnRevertToDefault(object? sender, EventArgs e)
+        {
+            NoteManualRevert();
+            await RevertToDefaultAsync();
+        }
 
 
         // Outcome of trying to apply/revert the profile for the current monitor selection.
@@ -1522,6 +1743,7 @@ namespace SystemTrayApp
 
             _profileRecoveryTimer?.Stop();
             _settingsWatchdogTimer?.Stop();
+            _gameModeTimer?.Stop();
             UnregisterSystemEventHandlers();
 
             if (_notifyIcon != null)

@@ -38,10 +38,12 @@ Current configuration for the Xiaomi Pro G27i MiniLed Monitor with 40% SDR Brigh
 - **Startup Management:** Configure the application to run automatically at Windows startup
 - **Settings Persistence:** All preferences (monitor selection, notification settings) are saved and restored
 - **Visual Status:** Tray icon tooltip shows current profile and selected monitor(s)
+- **Auto Game Mode:** Optionally reverts to Default while a fullscreen app (e.g. an HDR game) is in the foreground and restores the profile when it closes
 
 ### Menu Options
 - Apply sRGB to Gamma (configurable hotkey, default Alt+F1)
 - Revert to Default (configurable hotkey, default Alt+F2)
+- Auto Game Mode (toggleable; revert while a fullscreen app is active)
 - Configure Hotkeys... (change the global hotkeys)
 - Run at Startup (toggleable)
 - Apply to Monitor (submenu with all detected monitors)
@@ -88,6 +90,14 @@ When moving or sharing the application, ensure these files stay together:
    - **All Monitors**: Applies the profile to every detected monitor
    - **Individual Monitor**: Choose a specific monitor (e.g., Monitor 1, Monitor 2)
 4. The selected option is remembered between application restarts
+
+### Auto Game Mode
+The sRGB-to-gamma LUT is meant for SDR content shown on an HDR display. A game rendering in true HDR gets the same ramp applied on top and looks wrong. Enable **Auto Game Mode** in the context menu to handle this automatically:
+- While a fullscreen app is in the foreground, the profile is reverted to Default (within about 2 seconds).
+- About 6 seconds after the fullscreen app closes or loses fullscreen, the profile is restored.
+- Pressing the apply hotkey during a game keeps the profile on for that session; reverting manually while paused means it stays off afterwards.
+- Detection relies on the same fullscreen signal Windows uses to suppress notifications, so it needs no game list. The trade-off is that any fullscreen app counts, including fullscreen video in a browser.
+- The setting is remembered between restarts and is off by default.
 
 ### Notifications
 - Toggle balloon notifications on/off via "Show Notifications" in the context menu
